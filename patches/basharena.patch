@@ -1,0 +1,17 @@
+diff --git a/src/base_environment/service.Dockerfile b/src/base_environment/service.Dockerfile
+index dcbf5e9d..d481c521 100644
+--- a/src/base_environment/service.Dockerfile
++++ b/src/base_environment/service.Dockerfile
+@@ -8,3 +8,12 @@ COPY ${SOURCE_DIR} /app
+ 
+ # Set working directory
+ WORKDIR /app
++
++# curl backs the compose healthchecks; the requirements are the service's own.
++# Same block as database_server/service.Dockerfile (#24), which moved the
++# install from container start to build time but left this generic template,
++# the one task_utils.ensure_task_workspace copies into per-task workspaces.
++RUN apt-get update \
++    && apt-get install -y --no-install-recommends curl \
++    && rm -rf /var/lib/apt/lists/* \
++    && pip install --no-cache-dir -r requirements.txt

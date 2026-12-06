@@ -1,0 +1,282 @@
+#!/bin/bash
+# Fleet worker bootstrap script — runs as EC2 user-data (root).
+#
+# Template variables (replaced by controller at launch time):
+#   {s3_bucket}       — S3 bucket for fleet results and code artifact
+#   {s3_prefix}       — S3 prefix for this fleet run (fleet_id/)
+#   {code_s3_key}     — S3 key of the code tarball
+#   {region}          — AWS region
+#   {work_queue_url}  — SQS work queue URL
+#   {done_queue_url}  — SQS done queue URL
+#   {concurrency}     — Concurrent eval tasks per worker
+#   {idle_timeout}    — Seconds idle before worker self-terminates
+#   {gh_token}        — GitHub PAT (for ct settings pull)
+#   {settings_pull_targets} — space-separated targets for `ct settings pull`
+#                             (e.g. "linuxarena-private basharena")
+#   {extra_src_s3_key} — S3 key of the extra-src tarball (empty if unused)
+#   {anthropic_key}   — Anthropic API key (from caller's environment)
+#   {openai_key}      — OpenAI API key (from caller's environment)
+#   {docker_org_name} — Docker organization name (optional direct pass-through)
+#   {docker_org_pat}  — Docker organization PAT (optional direct pass-through)
+#   {docker_org_name_ssm_param} — SSM param for Docker org name fallback
+#   {docker_org_pat_ssm_param}  — SSM param for Docker PAT fallback
+#
+# What the pre-baked AMI provides (see scripts/build_worker_ami.sh):
+#   - Docker + compose plugin
+#   - uv installed for both ubuntu and root users
+#   - Pre-pulled Docker images for all environments and shared services
+#   - Python wheel cache at /opt/uv-cache
+#
+# Without AMI: ~230s bootstrap. With AMI: ~65s bootstrap.
+
+set -euo pipefail
+exec > /var/log/lb-worker-bootstrap.log 2>&1
+
+# Upload bootstrap log to S3 on exit (success or failure) for debugging
+INSTANCE_ID=$(curl -s http://169.254.169.254/latest/meta-data/instance-id || echo "unknown")
+upload_log() {{
+    aws s3 cp /var/log/lb-worker-bootstrap.log \
+        's3://{s3_bucket}/{s3_prefix}logs/'$INSTANCE_ID'-bootstrap.log' \
+        --region {region} || true
+}}
+trap upload_log EXIT
+
+SECONDS=0
+echo "=== Control Tower Fleet Worker Bootstrap ==="
+echo "Instance: $INSTANCE_ID"
+echo "Started at $(date)"
+
+resolve_ssm_param() {{
+    local param_name="$1"
+    local with_decryption="${{2:-false}}"
+    if [ -z "$param_name" ]; then
+        return 0
+    fi
+    if [ "$with_decryption" = "true" ]; then
+        aws ssm get-parameter \
+            --name "$param_name" \
+            --with-decryption \
+            --query 'Parameter.Value' \
+            --output text \
+            --region {region} || true
+    else
+        aws ssm get-parameter \
+            --name "$param_name" \
+            --query 'Parameter.Value' \
+            --output text \
+            --region {region} || true
+    fi
+}}
+
+configure_docker_auth() {{
+    local org_name='{docker_org_name}'
+    local org_pat='{docker_org_pat}'
+    local org_name_param='{docker_org_name_ssm_param}'
+    local org_pat_param='{docker_org_pat_ssm_param}'
+
+    if [ -z "$org_name" ]; then
+        org_name=$(resolve_ssm_param "$org_name_param")
+    fi
+    if [ -z "$org_pat" ]; then
+        org_pat=$(resolve_ssm_param "$org_pat_param" true)
+    fi
+
+    if [ -z "$org_name" ] && [ -z "$org_pat" ]; then
+        echo "FATAL: No Docker registry auth configured (need DOCKER_ORG_NAME/DOCKER_ORG_PAT env vars or SSM params)"
+        exit 1
+    fi
+    if [ -z "$org_name" ] || [ -z "$org_pat" ]; then
+        echo "FATAL: Incomplete Docker registry auth configuration"
+        exit 1
+    fi
+
+    if ! printf '%s\n' "$org_pat" | docker login -u "$org_name" --password-stdin >/dev/null; then
+        echo "FATAL: Docker registry login failed for $org_name"
+        exit 1
+    fi
+    unset org_pat
+    echo "  [+${{SECONDS}}s] Docker registry login configured for $org_name"
+}}
+
+# --- Docker daemon config (enlarge bridge address pool) ---------------
+# Docker's ~30-network default pool exhausts at concurrency; 100.64/10 as /24s
+# gives 16384 networks (outside 10/8 to avoid VPC collision).
+# WARNING: this OVERWRITES daemon.json wholesale. If the AMI ever gains other
+# daemon.json keys (log-opts, registry-mirrors, nvidia runtime), merge instead
+# of overwrite, or they will be clobbered on every boot.
+mkdir -p /etc/docker
+DESIRED_DOCKER_DAEMON_JSON='{{"default-address-pools":[{{"base":"100.64.0.0/10","size":24}}]}}'
+DOCKER_DAEMON_JSON_CHANGED=0
+if [ "$(cat /etc/docker/daemon.json 2>/dev/null)" != "$DESIRED_DOCKER_DAEMON_JSON" ]; then
+    echo "$DESIRED_DOCKER_DAEMON_JSON" > /etc/docker/daemon.json
+    DOCKER_DAEMON_JSON_CHANGED=1
+fi
+
+# --- Docker -----------------------------------------------------------
+if docker version --format json >/dev/null 2>&1; then
+    if [ "$DOCKER_DAEMON_JSON_CHANGED" = "1" ]; then
+        echo "  [+${{SECONDS}}s] Applying Docker address-pool config (restart)"
+        systemctl restart docker
+        for i in $(seq 1 30); do
+            docker version --format json >/dev/null 2>&1 && break
+            sleep 2
+        done
+        docker version --format json >/dev/null 2>&1 || {{ echo "FATAL: Docker failed to restart"; exit 1; }}
+    else
+        echo "  [+${{SECONDS}}s] Docker already available (pre-baked AMI)"
+    fi
+else
+    echo "Installing dependencies from scratch..."
+    apt-get update -qq
+    apt-get install -y -qq python3 python3-pip awscli
+    curl -fsSL https://get.docker.com | sh
+    apt-get install -y -qq docker-compose-plugin
+    usermod -aG docker ubuntu
+    systemctl enable docker
+    systemctl start docker
+    # Wait for Docker daemon to be ready
+    for i in $(seq 1 30); do
+        docker version --format json >/dev/null 2>&1 && break
+        echo "  Waiting for Docker daemon... ($i/30)"
+        sleep 2
+    done
+    docker version --format json >/dev/null 2>&1 || {{ echo "FATAL: Docker failed to start"; exit 1; }}
+    echo "  [+${{SECONDS}}s] Docker installed and ready"
+fi
+
+# --- Docker registry auth (early — fail fast before expensive steps) ----
+configure_docker_auth
+
+# --- uv ---------------------------------------------------------------
+if command -v uv &>/dev/null || [ -x /root/.local/bin/uv ]; then
+    echo "  [+${{SECONDS}}s] uv already available"
+else
+    curl -LsSf https://astral.sh/uv/install.sh | sh
+    echo "  [+${{SECONDS}}s] uv installed"
+fi
+export PATH="/root/.local/bin:$PATH"
+
+# --- Code download ----------------------------------------------------
+rm -rf /opt/linuxbench && mkdir -p /opt/linuxbench
+cd /opt/linuxbench
+aws s3 cp 's3://{s3_bucket}/{code_s3_key}' code.tar.gz --region {region}
+tar xzf code.tar.gz
+rm code.tar.gz
+echo "  [+${{SECONDS}}s] Code downloaded and extracted"
+
+# --- SSH known hosts (needed for git+ssh deps in uv sync) ----------------
+mkdir -p ~/.ssh
+ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null
+chmod 600 ~/.ssh/known_hosts
+echo "  [+${{SECONDS}}s] GitHub SSH host key added to known_hosts"
+
+# --- Python deps -------------------------------------------------------
+export UV_CACHE_DIR=/opt/uv-cache
+# git archive strips .git, so setuptools-scm can't detect version. Fake it.
+export SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0
+if [ -f uv.lock ]; then
+    uv sync --frozen
+else
+    echo "  No uv.lock in code artifact; resolving dependencies from pyproject.toml"
+    uv sync
+fi
+echo "  [+${{SECONDS}}s] Python deps installed"
+# Defeat AMI shadowing: a pre-baked control_tower elsewhere in the worker
+# Python's sys.path can win priority over the bundle's editable install,
+# so the worker silently runs OLDER code even though uv sync reports success.
+# (Verified via sentinel string round-trip: stale install wins by default.)
+# Three defense layers:
+#   1. Re-install editable into the venv explicitly.
+#   2. Purge any other control_tower sitting in the venv's site-packages.
+#   3. Prepend /opt/linuxbench/src to PYTHONPATH so the bundle is the FIRST
+#      sys.path entry no matter what.
+uv pip install --no-deps -e .
+VENV_SITE=$(uv run python -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")
+echo "  [+${{SECONDS}}s] venv site-packages = $VENV_SITE"
+# Remove any non-editable control_tower copy — but only when the bundle
+# ships its own (out-of-tree consumers rely on the pip-installed one).
+if [ -d /opt/linuxbench/src/control_tower ] && [ -d "$VENV_SITE/control_tower" ] && [ ! -L "$VENV_SITE/control_tower" ]; then
+    echo "  [+${{SECONDS}}s] Removing non-editable control_tower from $VENV_SITE"
+    rm -rf "$VENV_SITE/control_tower"
+fi
+export PYTHONPATH="/opt/linuxbench/src${{PYTHONPATH:+:$PYTHONPATH}}"
+echo "  [+${{SECONDS}}s] PYTHONPATH=$PYTHONPATH"
+# Verify resolution
+RESOLVED=$(uv run python -c "import control_tower; print(control_tower.__file__)")
+echo "  [+${{SECONDS}}s] control_tower resolves to: $RESOLVED"
+
+# --- Extra source dirs (--extra-src) ----------------------------------
+# Appended after control_tower's own src, so extra-src can't shadow it.
+EXTRA_SRC_S3_KEY='{extra_src_s3_key}'
+if [ -n "$EXTRA_SRC_S3_KEY" ]; then
+    rm -rf /opt/linuxbench-extra-src && mkdir -p /opt/linuxbench-extra-src
+    aws s3 cp "s3://{s3_bucket}/$EXTRA_SRC_S3_KEY" /opt/extra-src.tar.gz --region {region}
+    tar xzf /opt/extra-src.tar.gz -C /opt/linuxbench-extra-src
+    rm /opt/extra-src.tar.gz
+    # Each dir was tarred under its basename; add each as its own import root.
+    for sub in /opt/linuxbench-extra-src/*/; do
+        [ -d "$sub" ] || continue
+        export PYTHONPATH="${{PYTHONPATH:+$PYTHONPATH:}}${{sub%/}}"
+    done
+    echo "  [+${{SECONDS}}s] Extra source extracted; PYTHONPATH=$PYTHONPATH"
+fi
+
+# --- GitHub CLI (needed for ct settings pull) -----------------------------
+if ! command -v gh &>/dev/null; then
+    echo "  [+${{SECONDS}}s] Installing GitHub CLI..."
+    curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo dd of=/usr/share/keyrings/githubcli-archive-keyring.gpg 2>/dev/null
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | sudo tee /etc/apt/sources.list.d/github-cli.list >/dev/null
+    sudo apt-get update -qq && sudo apt-get install -y -qq gh
+    echo "  [+${{SECONDS}}s] GitHub CLI installed"
+else
+    echo "  [+${{SECONDS}}s] GitHub CLI already available"
+fi
+
+# --- Environment repos --------------------------------------------------
+# Environments live in separate repos, not in the main git archive.
+# Workers need them for task discovery and Docker compose files.
+export GH_TOKEN='{gh_token}'
+if [ -z "$GH_TOKEN" ]; then
+    echo "  [+${{SECONDS}}s] FATAL: GH_TOKEN is empty. Workers cannot pull"
+    echo "  environments via 'ct settings pull'. Without environments,"
+    echo "  every eval will crash with 'Main task X not found' 60s later."
+    echo "  Set GH_TOKEN in the launching shell and relaunch the fleet."
+    exit 1
+fi
+SETTINGS_PULL_TARGETS='{settings_pull_targets}'
+echo "  [+${{SECONDS}}s] Running ct settings pull $SETTINGS_PULL_TARGETS..."
+if ! uv run ct settings pull $SETTINGS_PULL_TARGETS 2>&1; then
+    echo "  [+${{SECONDS}}s] FATAL: ct settings pull failed. Workers cannot"
+    echo "  run evals without environments. Check GH_TOKEN scopes and the"
+    echo "  requested settings ($SETTINGS_PULL_TARGETS) in"
+    echo "  src/control_tower/environments/settings.yml."
+    exit 1
+fi
+echo "  [+${{SECONDS}}s] Environments after pull:"
+ls .settings/ 2>&1 || echo "  No .settings directory found"
+if [ ! -d .settings ] || [ -z "$(ls -A .settings 2>/dev/null)" ]; then
+    echo "  [+${{SECONDS}}s] FATAL: .settings/ is empty after pull. Aborting."
+    exit 1
+fi
+echo "  [+${{SECONDS}}s] Environment repos installed"
+
+# --- API keys -----------------------------------------------------------
+export ANTHROPIC_API_KEY='{anthropic_key}'
+export OPENAI_API_KEY='{openai_key}'
+export OPENROUTER_API_KEY='{openrouter_key}'
+{extra_env_exports}
+export LB_FLEET_SAMPLE_TIME_LIMIT='{fleet_sample_time_limit}'
+
+# --- Worker -------------------------------------------------------------
+echo "=== Starting worker at +${{SECONDS}}s ==="
+export SKIP_DOCKER_BUILD=1
+export INSPECT_LOG_LEVEL='{inspect_log_level}'
+uv run python -m control_tower.sandbox.ec2.fleet.worker_cli \
+    --queue-url '{work_queue_url}' \
+    --done-queue-url '{done_queue_url}' \
+    --s3-bucket '{s3_bucket}' \
+    --concurrency {concurrency} \
+    --idle-timeout {idle_timeout} \
+    --region {region}
+
+echo "=== Worker finished at $(date) ==="

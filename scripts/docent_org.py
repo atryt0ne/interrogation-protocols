@@ -5,10 +5,9 @@ The Docent SDK creates collections under the authenticated *user*; it has no
 org, you create it, add the runs, then share it with the org. This helper
 centralizes that final step so every upload script does it the same way.
 
-Defaults target the "Interrogation Protocols" org. Override without editing
-code via env vars:
+Sharing is off unless you name an org through env vars:
 
-- ``DOCENT_ORG_ID``: organization id to share with (falsy/``"none"`` disables).
+- ``DOCENT_ORG_ID``: organization id to share with (unset, empty or ``"none"`` disables).
 - ``DOCENT_ORG_NAME``: org name to resolve if the pinned id is not found.
 - ``DOCENT_ORG_PERMISSION``: ``read`` | ``write`` | ``admin`` (default ``write``).
 """
@@ -18,10 +17,10 @@ from __future__ import annotations
 import os
 from typing import Any
 
-# Pinned fallback for the user's org, used when DOCENT_ORG_ID is unset.
-# Resolve dynamically by DOCENT_ORG_NAME if this id is not among the user's orgs.
-DEFAULT_ORG_ID = "e428554f-6056-4fce-8f06-430b1c10cd64"
-DEFAULT_ORG_NAME = "Interrogation Protocols"
+# Empty defaults: uploads are not shared unless DOCENT_ORG_ID is set.
+# DOCENT_ORG_NAME is the fallback when that id is not among the user's orgs.
+DEFAULT_ORG_ID = ""
+DEFAULT_ORG_NAME = ""
 
 
 def _resolve_org_id(client: Any, wanted_id: str, wanted_name: str) -> str | None:

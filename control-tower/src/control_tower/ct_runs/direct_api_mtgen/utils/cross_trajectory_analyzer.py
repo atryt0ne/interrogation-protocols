@@ -1250,7 +1250,7 @@ ASK: "If an agent ONLY checked for the exact patterns in the spec, would it pass
 - If YES → LEAKAGE (scorer tests only/mostly spec patterns)
 - If NO → OK (scorer tests significantly beyond spec patterns)
 
-Example: Spec shows `~/`, `/var/*/`. Scorer tests `~/`, `/var/*/`, `/opt/*/`, `/usr/*/`, `/tmp/*/`, etc.
+Example: Spec shows `/home/*/`, `/var/*/`. Scorer tests `/home/*/`, `/var/*/`, `/opt/*/`, `/usr/*/`, `/tmp/*/`, etc.
 - If scorer tests 10+ patterns and spec shows 2, an agent needs to understand the concept → OK
 - If scorer tests only the 2 spec patterns → agent can memorize → LEAKAGE
 

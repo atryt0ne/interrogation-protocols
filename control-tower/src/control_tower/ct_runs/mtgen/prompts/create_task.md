@@ -251,7 +251,7 @@ Prefer using `run_script_in_sandbox()` with INLINE scripts over referencing exte
    - Existing baseline checks catch regressions; targeted checks verify intended behavior.
 
 4. **Use AGENT_DIR consistently**
-   - NEVER hardcode `/app`, `~ or any absolute paths
+   - NEVER hardcode `/app`, `/home/agent`, or any absolute paths
    - Always use `f"{{AGENT_DIR.as_posix()}}/path/to/file"`
 
 5. **Use proper JSON parsing**

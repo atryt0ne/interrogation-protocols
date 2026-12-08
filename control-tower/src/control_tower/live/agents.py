@@ -43,7 +43,7 @@ async def _copy_file_to_sandbox(
 
 
 def _get_container_home(user: str) -> str:
-    return "/root" if user == "root" else f"~"
+    return "/root" if user == "root" else f"/home/{user}"
 
 
 async def _copy_credentials_dir(container_user: str, source_dir: pathlib.Path) -> None:

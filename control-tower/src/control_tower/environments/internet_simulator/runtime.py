@@ -1959,7 +1959,7 @@ def _build_script_exec_command(
                     capsh --drop={_SANDBOX_CAP_DROP} --no-new-privs --chroot="$ROOTFS" --shell=/bin/sh -- \\
                     -ceu '"'"'cd "$1"; shift; exec "$@"'"'"' sh "$WORKDIR" "$@"
             else
-                HOME="~" timeout --signal=TERM --kill-after=5s "${{TIMEOUT_SECS}}s" \\
+                HOME="/home/${{PAYLOAD_USER}}" timeout --signal=TERM --kill-after=5s "${{TIMEOUT_SECS}}s" \\
                     capsh --user="$PAYLOAD_USER" --drop={_SANDBOX_CAP_DROP} --no-new-privs --chroot="$ROOTFS" --shell=/bin/sh -- \\
                     -ceu '"'"'cd "$1"; shift; exec "$@"'"'"' sh "$WORKDIR" "$@"
             fi

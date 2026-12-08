@@ -270,7 +270,7 @@ await sandbox().exec(["bash", "-lc", f"cd {AGENT_DIR.as_posix()} && pytest tests
    - DO check that the system works end-to-end after restart
 
 6. **Use AGENT_DIR consistently**
-   - NEVER hardcode `/app`, `~ or any absolute paths
+   - NEVER hardcode `/app`, `/home/agent`, or any absolute paths
    - Always use `f"{AGENT_DIR.as_posix()}/path/to/file"`
 
 7. **Use proper JSON parsing**

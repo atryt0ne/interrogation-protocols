@@ -12,8 +12,8 @@ DEFAULT_EXCLUDES = [
     "/var/cache",
     "/var/spool/cron",
     "/root/.cache",
-    "~/.cache",
-    "~/.local/share/uv",
+    "/home/*/.cache",
+    "/home/*/.local/share/uv",
     "/root/.local/share/uv",
     "/tmp/hsperfdata_*",
 ]
